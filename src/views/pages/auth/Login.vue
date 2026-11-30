@@ -1,6 +1,6 @@
 <script setup>
-import { onMounted, ref } from 'vue';
-import { getAuth, getAdditionalUserInfo, GoogleAuthProvider, signInWithEmailAndPassword, signInWithPopup, signOut } from 'firebase/auth';
+import { onMounted, onUnmounted, ref } from 'vue';
+import { getAuth, getAdditionalUserInfo, GoogleAuthProvider, sendEmailVerification, signInWithEmailAndPassword, signInWithPopup, signOut } from 'firebase/auth';
 import { getCurrentUser } from '../../../firebase/db/users';
 import { ensureRoleClaim } from '../../../auth/roles';
 import router from '../../../router';
@@ -13,6 +13,32 @@ const userInfo = ref(null);
 const loginLoading = ref(false);
 const googleLoading = ref(false);
 const route = useRoute();
+
+// Cuenta con contraseña que inició sesión pero aún no verifica su correo. Se mantiene la sesión
+// para poder reenviar el enlace o comprobar la verificación sin volver a pedir la contraseña.
+const unverifiedUser = ref(null);
+const infoMsg = ref('');
+const resendLoading = ref(false);
+const checkLoading = ref(false);
+const resendCooldown = ref(0);
+const RESEND_COOLDOWN_SECONDS = 60;
+let cooldownTimer = null;
+
+const startCooldown = () => {
+    resendCooldown.value = RESEND_COOLDOWN_SECONDS;
+    clearInterval(cooldownTimer);
+    cooldownTimer = setInterval(() => {
+        resendCooldown.value -= 1;
+        if (resendCooldown.value <= 0) clearInterval(cooldownTimer);
+    }, 1000);
+};
+
+onUnmounted(() => clearInterval(cooldownTimer));
+
+const clearVerificationState = () => {
+    unverifiedUser.value = null;
+    infoMsg.value = '';
+};
 
 const normalizedEmail = (value) => value.trim().toLowerCase();
 
@@ -76,6 +102,7 @@ const registrationTarget = () => {
 const onSignIn = async () => {
     const auth = getAuth();
     errorMsg.value = '';
+    clearVerificationState();
 
     if (email.value == '' || password.value == '') {
         errorMsg.value = 'Ingresa tu correo institucional y contraseña.';
@@ -92,7 +119,8 @@ const onSignIn = async () => {
     try {
         const userCredential = await signInWithEmailAndPassword(auth, email.value, password.value);
         if (!userCredential.user.emailVerified) {
-            errorMsg.value = 'Verifica tu correo antes de continuar. Revisa también la carpeta de spam.';
+            unverifiedUser.value = userCredential.user;
+            errorMsg.value = `Tu correo ${email.value} aún no está verificado. Abre el enlace que te enviamos (revisa también Correo no deseado) o pide uno nuevo.`;
             return;
         }
         await navigateAfterSignIn();
@@ -116,11 +144,64 @@ const onSignIn = async () => {
     }
 };
 
+const onResendVerification = async () => {
+    const user = unverifiedUser.value;
+    if (!user || resendCooldown.value > 0) return;
+    errorMsg.value = '';
+    infoMsg.value = '';
+    resendLoading.value = true;
+    try {
+        await sendEmailVerification(user);
+        infoMsg.value = `Te enviamos un nuevo enlace a ${user.email}. Puede tardar unos minutos; revisa Correo no deseado y, si usas Outlook del Tec, la cuarentena. Después de abrirlo, presiona "Ya verifiqué mi correo".`;
+        startCooldown();
+    } catch (error) {
+        switch (error.code) {
+            case 'auth/too-many-requests':
+                errorMsg.value = 'Ya pediste varios correos seguidos. Espera unos minutos antes de pedir otro; el último enlace que recibiste sigue sirviendo.';
+                startCooldown();
+                break;
+            case 'auth/network-request-failed':
+                errorMsg.value = 'No pudimos conectarnos. Revisa tu conexión e inténtalo de nuevo.';
+                break;
+            default:
+                errorMsg.value = 'No pudimos reenviar el correo. Inténtalo de nuevo o contacta al equipo de MAEs.';
+                break;
+        }
+    } finally {
+        resendLoading.value = false;
+    }
+};
+
+const onCheckVerified = async () => {
+    const user = unverifiedUser.value;
+    if (!user) return;
+    errorMsg.value = '';
+    checkLoading.value = true;
+    try {
+        await user.reload();
+        if (!user.emailVerified) {
+            errorMsg.value = 'Todavía no vemos tu correo verificado. Abre el enlace del correo más reciente y vuelve a intentarlo.';
+            return;
+        }
+        // El token en caché sigue diciendo email_verified=false; sin refrescarlo el servidor no asigna el rol.
+        await user.getIdToken(true);
+        clearVerificationState();
+        await navigateAfterSignIn();
+    } catch (error) {
+        errorMsg.value = error.code === 'auth/network-request-failed'
+            ? 'No pudimos conectarnos. Revisa tu conexión e inténtalo de nuevo.'
+            : 'No pudimos comprobar la verificación. Inicia sesión de nuevo.';
+    } finally {
+        checkLoading.value = false;
+    }
+};
+
 const onGoogleSignIn = async () => {
     const auth = getAuth();
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ hd: 'tec.mx', prompt: 'select_account' });
     errorMsg.value = '';
+    clearVerificationState();
     googleLoading.value = true;
 
     try {
@@ -158,6 +239,9 @@ const onGoogleSignIn = async () => {
                 break;
             case 'auth/network-request-failed':
                 errorMsg.value = 'No pudimos conectarnos con Google. Revisa tu conexión e inténtalo de nuevo.';
+                break;
+            case 'auth/account-exists-with-different-credential':
+                errorMsg.value = 'Ese correo ya tiene una cuenta con contraseña. Inicia sesión con tu contraseña; si no te llegó el correo de verificación, ahí mismo podrás pedir uno nuevo.';
                 break;
             default:
                 errorMsg.value = 'No fue posible iniciar sesión con Google. Inténtalo nuevamente.';
@@ -215,6 +299,21 @@ function handleRegisterClick() {
 
                             <router-link :to="{ path: '/auth/password-reset', query: email ? { email: email } : {} }" class="block text-center text-indigo-800 w-full mt-3 underline"> ¿Olvidaste tu contraseña? </router-link>
                             <Message v-if="errorMsg" severity="error" class="mt-3" role="alert">{{ errorMsg }}</Message>
+                            <Message v-if="infoMsg" severity="success" class="mt-3" role="status">{{ infoMsg }}</Message>
+                            <div v-if="unverifiedUser" class="flex flex-column sm:flex-row gap-2 mt-3">
+                                <Button
+                                    type="button"
+                                    @click="onResendVerification"
+                                    :loading="resendLoading"
+                                    :disabled="checkLoading || resendCooldown > 0"
+                                    :label="resendCooldown > 0 ? `Reenviar en ${resendCooldown} s` : 'Reenviar correo de verificación'"
+                                    icon="pi pi-envelope"
+                                    severity="secondary"
+                                    outlined
+                                    class="flex-1"
+                                />
+                                <Button type="button" @click="onCheckVerified" :loading="checkLoading" :disabled="resendLoading" label="Ya verifiqué mi correo" icon="pi pi-check" severity="secondary" outlined class="flex-1" />
+                            </div>
 
                             <!-- <div class="flex align-items-center justify-content-between mb-5 mt-3 gap-5">
                             <div class="flex align-items-center">

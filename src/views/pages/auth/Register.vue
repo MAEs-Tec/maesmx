@@ -139,7 +139,7 @@ const onSignUp = async () => {
         console.error(error);
         switch (error.code) {
             case 'auth/email-already-in-use':
-                errorMsg.value = 'Ese correo ya tiene una cuenta. Inicia sesión o restablece tu contraseña.';
+                errorMsg.value = 'Ese correo ya tiene una cuenta. Inicia sesión con tu contraseña; si no te llegó el correo de verificación, ahí podrás pedir uno nuevo. Si no recuerdas la contraseña, restablécela.';
                 break;
             case 'auth/network-request-failed':
                 errorMsg.value = 'No pudimos conectarnos. Revisa tu conexión e inténtalo de nuevo.';
